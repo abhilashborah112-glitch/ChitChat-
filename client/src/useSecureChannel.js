@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
-import { decryptText, deriveSharedKey, encryptText, fingerprint, generateIdentity, importPrivateKey } from './crypto';
+import { decryptMedia, decryptText, deriveSharedKey, encryptMedia, encryptText, fingerprint, generateIdentity, importPrivateKey } from './crypto';
 
 // Talks to the ChitChat relay server (see /server). Everything that leaves this
 // browser is a public key or ciphertext, so the server cannot read the chats.
@@ -75,7 +75,7 @@ function loadSeen() {
  * Messages for people who are offline wait in the server's inbox. Packets can
  * arrive twice (at-least-once delivery), so repeats are dropped by (sender, msgId).
  */
-export function useSecureChannel({ name, onMessage, onAck }) {
+export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState('connecting');
   const [problem, setProblem] = useState('');
@@ -89,10 +89,10 @@ export function useSecureChannel({ name, onMessage, onAck }) {
   const peersRef = useRef(new Map()); // id -> { id, name, key, fingerprint, online }
   const seenRef = useRef(loadSeen());
   const nameRef = useRef(name);
-  const handlers = useRef({ onMessage, onAck });
+  const handlers = useRef({ onMessage, onMedia, onAck });
 
   useEffect(() => {
-    handlers.current = { onMessage, onAck };
+    handlers.current = { onMessage, onMedia, onAck };
   });
 
   const addLog = useCallback((entry) => {
@@ -161,9 +161,17 @@ export function useSecureChannel({ name, onMessage, onAck }) {
           if (!peer) throw new Error('unknown sender');
           const seenId = `${packet.from}:${packet.msgId}`;
           if (!seenRef.current.includes(seenId)) {
-            const text = await decryptText(peer.key, packet);
-            addLog({ direction: 'in', peer: peer.name, iv: packet.iv, ct: packet.ct, text });
-            handlers.current.onMessage?.(packet.from, text, packet.msgId, { sentAt: packet.sentAt, queued: Boolean(packet.queued) });
+            const meta = { sentAt: packet.sentAt, queued: Boolean(packet.queued), ownerId: identity.id };
+            if (packet.kind === 'media') {
+              const media = await decryptMedia(peer.key, packet);
+              // Wait until the receiving browser has stored the file before acknowledging delivery.
+              await handlers.current.onMedia(packet.from, media, packet.msgId, meta);
+              addLog({ direction: 'in', peer: peer.name, iv: packet.iv, ct: packet.ct.slice(0, 1200) + '…', text: 'Attachment: ' + media.fileName });
+            } else {
+              const text = await decryptText(peer.key, packet);
+              addLog({ direction: 'in', peer: peer.name, iv: packet.iv, ct: packet.ct, text });
+              handlers.current.onMessage?.(packet.from, text, packet.msgId, meta);
+            }
             rememberSeen(seenId);
           }
           // Always (re)send the receipt: the sender may have missed the first one.
@@ -172,7 +180,9 @@ export function useSecureChannel({ name, onMessage, onAck }) {
           handlers.current.onAck?.(packet.from, packet.msgId);
         }
       } catch {
-        addLog({ direction: 'in', error: 'Could not decrypt a message (wrong key or tampered data).' });
+        addLog({ direction: 'in', error: 'Could not decrypt or save a message.' });
+        // Do not delete an offline attachment that could not be saved/decrypted.
+        return packet.kind === 'media' ? false : undefined;
       }
     }
 
@@ -201,9 +211,9 @@ export function useSecureChannel({ name, onMessage, onAck }) {
       socket.on(PACKET_EVENT, (packet, confirm) => {
         chain = chain
           .then(() => handle(packet, identity))
-          .finally(() => {
-            // Tells the server this packet arrived, so it can delete it from our inbox.
-            if (typeof confirm === 'function') confirm();
+          .then((result) => {
+            // Delete queued media only after it has been decrypted and stored locally.
+            if (result !== false && typeof confirm === 'function') confirm();
           });
       });
 
@@ -241,5 +251,19 @@ export function useSecureChannel({ name, onMessage, onAck }) {
     [addLog],
   );
 
-  return { ready, status, problem, me, peers, log, send };
+  const sendMedia = useCallback(async (peerId, metadata, bytes, msgId) => {
+    const peer = peersRef.current.get(peerId);
+    const socket = socketRef.current;
+    if (!peer) throw new Error('Unknown contact.');
+    if (!socket?.connected) throw new Error('Not connected to the server.');
+    const { iv, ct } = await encryptMedia(peer.key, metadata, bytes);
+    const reply = await socket.timeout(15000).emitWithAck(PACKET_EVENT, {
+      type: 'msg', kind: 'media', from: identityRef.current.id, to: peerId, msgId, iv, ct,
+    });
+    if (!reply?.ok) throw new Error(reply?.error || 'The server did not accept the attachment.');
+    addLog({ direction: 'out', peer: peer.name, iv, ct: ct.slice(0, 1200) + '…', text: 'Attachment: ' + metadata.fileName });
+    return reply;
+  }, [addLog]);
+
+  return { ready, status, problem, me, peers, log, send, sendMedia };
 }

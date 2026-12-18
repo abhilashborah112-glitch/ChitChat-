@@ -1,3 +1,5 @@
+import { MAX_MEDIA_HEADER_BYTES, mediaMetadata } from './mediaFormat.js';
+
 // End-to-end encryption helpers built on the browser's Web Crypto API.
 //
 //   Key agreement : ECDH on curve P-256   (each user has a key pair)
@@ -12,9 +14,11 @@ const decoder = new TextDecoder();
 
 function toBase64(buffer) {
   let binary = '';
-  new Uint8Array(buffer).forEach((byte) => {
-    binary += String.fromCharCode(byte);
-  });
+  const bytes = new Uint8Array(buffer);
+  // Work in chunks so even a 2 MB attachment avoids a huge argument list.
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
   return btoa(binary);
 }
 
@@ -73,4 +77,44 @@ export async function fingerprint(publicJwk) {
   const digest = await crypto.subtle.digest('SHA-256', encoder.encode(`${publicJwk.x}.${publicJwk.y}`));
   const hex = Array.from(new Uint8Array(digest).slice(0, 10), (b) => b.toString(16).padStart(2, '0')).join('');
   return hex.match(/.{1,4}/g).join(' ').toUpperCase();
+}
+
+
+// Media has its own authenticated format: a 4-byte header length, a JSON
+// metadata header, then the original file bytes. The entire envelope is
+// encrypted with the existing ECDH-derived AES key and a fresh 96-bit IV.
+// Domain separation prevents changing a media packet into a text packet.
+const MEDIA_AAD = encoder.encode('ChitChat media v1');
+
+export async function encryptMedia(key, metadata, fileBytes) {
+  const bytes = new Uint8Array(fileBytes);
+  const clean = mediaMetadata(metadata.fileName, bytes.byteLength, metadata.kind);
+  const header = encoder.encode(JSON.stringify(clean));
+  if (header.byteLength > MAX_MEDIA_HEADER_BYTES) throw new Error('File metadata is too large.');
+  const envelope = new Uint8Array(4 + header.byteLength + bytes.byteLength);
+  new DataView(envelope.buffer).setUint32(0, header.byteLength);
+  envelope.set(header, 4);
+  envelope.set(bytes, 4 + header.byteLength);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: MEDIA_AAD }, key, envelope);
+  return { iv: toBase64(iv), ct: toBase64(cipher) };
+}
+
+export async function decryptMedia(key, { iv, ct }) {
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: fromBase64(iv), additionalData: MEDIA_AAD },
+    key, fromBase64(ct),
+  );
+  if (plain.byteLength < 5) throw new Error('Invalid attachment.');
+  const length = new DataView(plain).getUint32(0);
+  if (length < 1 || length > MAX_MEDIA_HEADER_BYTES || 4 + length >= plain.byteLength) {
+    throw new Error('Invalid attachment metadata.');
+  }
+  const header = JSON.parse(decoder.decode(new Uint8Array(plain, 4, length)));
+  const bytes = new Uint8Array(plain, 4 + length);
+  const metadata = mediaMetadata(header.fileName, bytes.byteLength, header.kind);
+  if (header.size !== metadata.size || header.mimeType !== metadata.mimeType) {
+    throw new Error('Invalid attachment metadata.');
+  }
+  return { ...metadata, bytes };
 }

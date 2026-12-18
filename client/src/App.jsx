@@ -28,6 +28,9 @@ import ProfileModal from './components/ProfileModal';
 import NewChatModal from './components/NewChatModal';
 import EncryptionPanel from './components/EncryptionPanel';
 import SecurityModal from './components/SecurityModal';
+import AttachmentBubble from './components/AttachmentBubble';
+import { mediaMetadata } from './mediaFormat';
+import { attachmentKey, saveAttachment, removeAttachment } from './mediaStorage';
 import {
   EMOJIS,
   escapeRegExp,
@@ -93,6 +96,7 @@ function Highlight({ text, query }) {
 }
 
 function StatusTicks({ status }) {
+  if (status === 'sending') return <span className="attach-sending" aria-label="Sending">…</span>;
   if (status === 'failed') return <X size={15} className="tick" />;
   if (status === 'sent') return <Check size={15} className="tick" />;
   if (status === 'delivered') return <CheckCheck size={15} className="tick" />;
@@ -121,6 +125,8 @@ export default function App() {
 
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [mediaSending, setMediaSending] = useState(false);
+  const [mediaError, setMediaError] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [chatQuery, setChatQuery] = useState('');
@@ -216,6 +222,18 @@ export default function App() {
     name: unnamed ? '' : profile.name.trim(), // nobody is announced to others until they have a name
     onMessage: (peerId, text, msgId, meta) => {
       updateSecure(peerId, (list) => [...list, { id: msgId, sender: 'other', kind: 'text', text, ts: meta?.sentAt || Date.now() }]);
+      if (activeChatRef.current !== securePeerChatId(peerId)) {
+        setSecureUnread((prev) => ({ ...prev, [peerId]: (prev[peerId] || 0) + 1 }));
+      }
+    },
+    onMedia: async (peerId, media, msgId, meta) => {
+      // A receipt is sent only after the actual bytes are saved in this browser.
+      const owner = meta.ownerId;
+      const id = attachmentKey(owner, peerId, 'other', msgId);
+      const { bytes, kind, fileName, size, mimeType } = media;
+      await saveAttachment(id, new Blob([bytes], { type: mimeType }));
+      const record = { id: msgId, sender: 'other', kind, fileName, size, attachmentId: id, ts: meta?.sentAt || Date.now() };
+      updateSecure(peerId, (list) => list.some((m) => m.id === msgId && m.sender === 'other') ? list : [...list, record]);
       if (activeChatRef.current !== securePeerChatId(peerId)) {
         setSecureUnread((prev) => ({ ...prev, [peerId]: (prev[peerId] || 0) + 1 }));
       }
@@ -326,6 +344,7 @@ export default function App() {
     setChatQuery('');
     setEmojiOpen(false);
     setAttachOpen(false);
+    setMediaError('');
     setMenuOpen(false);
     setTimeout(() => messageInputRef.current?.focus(), 0);
   };
@@ -350,10 +369,41 @@ export default function App() {
     setEmojiOpen(false);
   };
 
+  const sendSecureAttachment = async (file, kind) => {
+    if (!secureReady || mediaSending) return;
+    const peerId = activeChat.peerId;
+    const msgId = crypto.randomUUID();
+    let added = false;
+    setMediaError('');
+    setMediaSending(true);
+    try {
+      const metadata = mediaMetadata(file.name, file.size, kind);
+      const bytes = await file.arrayBuffer();
+      const id = attachmentKey(secure.me.id, peerId, 'me', msgId);
+      await saveAttachment(id, new Blob([bytes], { type: metadata.mimeType }));
+      const message = {
+        ...metadata, id: msgId, sender: 'me', attachmentId: id,
+        ts: Date.now(), status: 'sending',
+      };
+      updateSecure(peerId, (list) => [...list, message]);
+      added = true;
+      await secure.sendMedia(peerId, metadata, bytes, msgId);
+      updateSecure(peerId, (list) => list.map((m) =>
+        m.id === msgId && m.status === 'sending' ? { ...m, status: 'sent' } : m));
+    } catch (error) {
+      if (added) updateSecure(peerId, (list) => list.map((m) =>
+        m.id === msgId ? { ...m, status: 'failed' } : m));
+      setMediaError(error.message || 'Could not send attachment.');
+    } finally {
+      setMediaSending(false);
+    }
+  };
+
   const handleImagePicked = async (event) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !activeChat || activeChat.secure) return;
+    if (!file || !activeChat) return;
+    if (activeChat.secure) { await sendSecureAttachment(file, 'image'); return; }
     try {
       const thumb = await makeThumbnail(file);
       const message = {
@@ -372,10 +422,11 @@ export default function App() {
     }
   };
 
-  const handleDocPicked = (event) => {
+  const handleDocPicked = async (event) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !activeChat || activeChat.secure) return;
+    if (!file || !activeChat) return;
+    if (activeChat.secure) { await sendSecureAttachment(file, 'file'); return; }
     const message = {
       id: Date.now(),
       sender: 'me',
@@ -412,7 +463,12 @@ export default function App() {
     if (!activeChat) return;
     if (!window.confirm(`Clear all messages with ${activeChat.name}?`)) return;
     if (activeChat.secure) {
-      if (activeChat.peerId) updateSecure(activeChat.peerId, () => []);
+      if (activeChat.peerId) {
+        for (const message of secureMessages[activeChat.peerId] || []) {
+          if (message.attachmentId) removeAttachment(message.attachmentId).catch(() => {});
+        }
+        updateSecure(activeChat.peerId, () => []);
+      }
     } else setConversations((prev) => ({ ...prev, [activeChat.id]: [] }));
     setMenuOpen(false);
   };
@@ -463,10 +519,11 @@ export default function App() {
       nodes.push(
         <div key={msg.id} className={`message-row ${mine ? 'sent' : 'received'} ${startsGroup ? 'group-start' : ''}`}>
           <div className={`bubble ${msg.kind !== 'text' ? 'bubble-media' : ''}`}>
-            {msg.kind === 'image' && (
+            {msg.attachmentId && <AttachmentBubble message={msg} />}
+            {msg.kind === 'image' && !msg.attachmentId && (
               <img className="bubble-image" src={msg.thumb} alt={msg.fileName} draggable="false" />
             )}
-            {msg.kind === 'file' && (
+            {msg.kind === 'file' && !msg.attachmentId && (
               <div className="bubble-file">
                 <span className="bubble-file-icon">
                   <FileText size={20} />
@@ -740,6 +797,11 @@ export default function App() {
               </section>
 
               <footer className="composer-wrap">
+                {isSecureChat && (mediaSending || mediaError) && (
+                  <p className={mediaError ? 'attachment-error' : 'attachment-progress'} role="status">
+                    {mediaError || 'Encrypting and sending attachment…'}
+                  </p>
+                )}
                 <form className="composer" onSubmit={handleSend}>
                   <div className="popover-anchor" data-popover>
                     <button
@@ -782,8 +844,8 @@ export default function App() {
                       }}
                       aria-label="Attach"
                       aria-expanded={attachOpen}
-                      disabled={isSecureChat}
-                      title={isSecureChat ? 'Attachments are not encrypted in this demo' : 'Attach'}
+                      disabled={isSecureChat && (!secureReady || mediaSending)}
+                      title={isSecureChat ? 'Send an encrypted photo or document (up to 2 MB)' : 'Attach'}
                     >
                       <Paperclip size={20} />
                     </button>
@@ -811,7 +873,7 @@ export default function App() {
                     )}
                   </div>
 
-                  <input ref={imageInputRef} type="file" accept="image/*" hidden onChange={handleImagePicked} />
+                  <input ref={imageInputRef} type="file" accept={isSecureChat ? ".jpg,.jpeg,.png,.gif,.webp,.bmp,.avif" : "image/*"} hidden onChange={handleImagePicked} />
                   <input ref={docInputRef} type="file" accept=".pdf,.doc,.docx,.txt,.xlsx,.pptx" hidden onChange={handleDocPicked} />
 
                   <input

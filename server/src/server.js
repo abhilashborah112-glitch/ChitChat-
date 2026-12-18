@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import express from 'express';
 import { Server } from 'socket.io';
-import { attachRelay } from './relay.js';
+import { attachRelay, MAX_MEDIA_PACKET_BYTES } from './relay.js';
 
 /**
  * Builds (but does not start) the HTTP + Socket.IO server.
@@ -15,7 +15,7 @@ export function createRelayServer({ origins = ['http://localhost:5173'], inbox, 
   const httpServer = createServer(app);
   const io = new Server(httpServer, {
     cors: { origin: origins },
-    maxHttpBufferSize: 64 * 1024,
+    maxHttpBufferSize: MAX_MEDIA_PACKET_BYTES + 4096, // media ciphertext + Socket.IO framing
   });
   const relay = attachRelay(io, { inbox, store });
 
