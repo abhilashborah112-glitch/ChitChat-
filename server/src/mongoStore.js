@@ -33,7 +33,7 @@ export function explainMongoError(error) {
  * Connects, checks the connection with a ping, and prepares the collections.
  * Throws an Error whose message is safe to print (no password).
  */
-export async function createMongoStore({ uri, dbName, ttlMs, timeoutMs = 8000 }) {
+export async function createMongoStore({ uri, dbName, ttlMs, timeoutMs = 8000, accountsEnabled = false }) {
   if (!uri) throw new Error('MONGODB_URI is not set.');
 
   const client = new MongoClient(uri, { serverSelectionTimeoutMS: timeoutMs });
@@ -52,6 +52,13 @@ export async function createMongoStore({ uri, dbName, ttlMs, timeoutMs = 8000 })
 
   const users = db.collection('users');
   const inbox = db.collection('inbox');
+  const accounts = db.collection('accounts');
+  if (accountsEnabled) {
+    await accounts.createIndex({ googleSub: 1 }, { unique: true });
+    await accounts.createIndex({ email: 1 }, { unique: true });
+  }
+  const fromDoc = (doc) => doc ? ({ id: doc._id, googleSub: doc.googleSub, email: doc.email,
+    name: doc.name, publicKey: doc.publicKey, keyBackup: doc.keyBackup, createdAt: doc.createdAt }) : null;
 
   // Old queued packets disappear from the database by themselves (checked about once a minute).
   // Changing the TTL later means the index options differ, so we replace the index in that case.
@@ -74,7 +81,13 @@ export async function createMongoStore({ uri, dbName, ttlMs, timeoutMs = 8000 })
     async dropAll() {
       await users.deleteMany({});
       await inbox.deleteMany({});
+      if (accountsEnabled) await accounts.deleteMany({});
     },
+    async loadAccounts() { return (await accounts.find({}).toArray()).map(fromDoc); },
+    async findAccountByGoogleSub(googleSub) { return fromDoc(await accounts.findOne({ googleSub })); },
+    async findAccountByEmail(email) { return fromDoc(await accounts.findOne({ email })); },
+    async createAccount({ id, ...account }) { await accounts.insertOne({ _id: id, ...account }); },
+    async updateAccountName(id, name) { await accounts.updateOne({ _id: id }, { $set: { name } }); },
     async loadUsers() {
       const docs = await users.find({}).sort({ updatedAt: 1 }).toArray();
       return docs.map((doc) => ({

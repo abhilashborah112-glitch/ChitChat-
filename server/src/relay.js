@@ -120,6 +120,7 @@ export function attachRelay(io, options = {}) {
   const config = { ...DEFAULT_INBOX_OPTIONS, ...options.inbox };
   // Optional storage (see store.js). Without one, everything lives in memory only.
   const store = options.store ?? null;
+  const auth = options.auth ?? null;
 
   // Working copies, kept in memory for speed. Every change is also written to
   // the store (if there is one) and loaded back by restore() after a restart.
@@ -148,12 +149,19 @@ export function attachRelay(io, options = {}) {
   /** Loads users and queued packets from the store. Call once before accepting connections. */
   async function restore() {
     if (!store) return { users: 0, queued: 0 };
-    for (const hello of await store.loadUsers()) {
-      if (known.size < config.maxKnownUsers) known.set(hello.from, hello);
+    if (auth) {
+      for (const account of await auth.listAccounts()) {
+        if (known.size < config.maxKnownUsers) known.set(account.id, accountHello(account));
+      }
+    } else {
+      for (const hello of await store.loadUsers()) {
+        if (known.size < config.maxKnownUsers) known.set(hello.from, hello);
+      }
     }
     const now = Date.now();
     let queued = 0;
     for (const item of await store.loadInbox()) {
+      if (auth && !known.has(item.userId)) continue; // legacy demo entries remain untouched
       if (now - item.storedAt > config.ttlMs) {
         background(() => store.removeInboxItem(item.id), 'remove expired');
         continue;
@@ -252,6 +260,16 @@ export function attachRelay(io, options = {}) {
   }, config.sweepMs);
   sweeper.unref?.();
 
+  function accountHello(account) {
+    return { type: 'hello', reply: false, from: account.id, name: account.name, publicKey: account.publicKey };
+  }
+  async function registerAccount(account) {
+    const hello = accountHello(account);
+    known.set(account.id, hello);
+    await store?.saveUser(hello);
+    io.emit(PACKET_EVENT, { ...hello, offline: true });
+  }
+
   // ---- connections --------------------------------------------------------
 
   io.on('connection', (socket) => {
@@ -284,6 +302,18 @@ export function attachRelay(io, options = {}) {
       if (userId && raw.from !== userId) return reply({ ok: false, error: 'You cannot send as someone else.' });
       if (!userId && raw.type !== 'hello') return reply({ ok: false, error: 'Send a "hello" first.' });
 
+      if (auth) {
+        const account = socket.data.account;
+        if (!auth.session(socket.data.sessionToken)) {
+          reply({ ok: false, error: 'Session expired. Sign in again.' });
+          socket.disconnect(true);
+          return;
+        }
+        if (raw.from !== account.id) return reply({ ok: false, error: 'You cannot send as someone else.' });
+        if (raw.type === 'hello' && !sameKey(account.publicKey, raw.publicKey)) {
+          return reply({ ok: false, error: 'This account uses a different key.' });
+        }
+      }
       const packet = sanitize(raw);
 
       if (packet.type === 'hello') {
@@ -307,7 +337,16 @@ export function attachRelay(io, options = {}) {
         }
         // Remember the user. Saved in the background: it is public data and is
         // announced again on every reconnect, so a missed save heals itself.
-        if (!existing || existing.name !== packet.name) background(() => store.saveUser(packet), 'save user');
+        if (!existing || existing.name !== packet.name) {
+          background(() => store.saveUser(packet), 'save user');
+          if (auth) background(() => auth.updateName(packet.from, packet.name), 'save account name');
+        }
+        // One active socket per account. Multiple devices restore the same key,
+        // but the new active connection replaces the old one to prevent inbox races.
+        if (auth && online.has(userId) && online.get(userId) !== socket.id) {
+          const oldSocket = io.sockets.sockets.get(online.get(userId));
+          oldSocket?.disconnect(true);
+        }
         known.set(userId, packet);
         online.set(userId, socket.id);
         socket.broadcast.emit(PACKET_EVENT, packet);
@@ -344,6 +383,8 @@ export function attachRelay(io, options = {}) {
   });
 
   return {
+    registerAccount,
+    getPeer: (id) => known.has(id) ? { ...known.get(id), online: online.has(id) } : null,
     onlineCount: () => online.size,
     queuedCount: () => queuedTotal,
     restore,

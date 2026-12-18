@@ -7,6 +7,7 @@ import {
   FileText,
   Image as ImageIcon,
   Lock,
+  LogOut,
   MessageCircle,
   Moon,
   Paperclip,
@@ -28,6 +29,9 @@ import ProfileModal from './components/ProfileModal';
 import NewChatModal from './components/NewChatModal';
 import EncryptionPanel from './components/EncryptionPanel';
 import SecurityModal from './components/SecurityModal';
+import AuthScreen from './components/AuthScreen';
+import ContactSearchModal from './components/ContactSearchModal';
+import { authRequest } from './authClient';
 import AttachmentBubble from './components/AttachmentBubble';
 import { mediaMetadata } from './mediaFormat';
 import { attachmentKey, saveAttachment, removeAttachment } from './mediaStorage';
@@ -104,19 +108,43 @@ function StatusTicks({ status }) {
 }
 
 export default function App() {
+  const [config, setConfig] = useState(null);
+  const [error, setError] = useState('');
+  const [session, setSession] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let mounted = true;
+    authRequest('config').then((result) => { if (mounted) setConfig(result); })
+      .catch((err) => { if (mounted) setError(err.message || 'Could not connect to ChitChat.'); });
+    return () => { mounted = false; };
+  }, [attempt]);
+  const restart = () => { setConfig(null); setError(''); setAttempt((n) => n + 1); };
+  const logout = () => {
+    if (session) authRequest('logout', { token: session.token, body: {} }).catch(() => {});
+    setSession(null); restart();
+  };
+  if (session) return <ChatApp key={session.account.id} session={session} onLogout={logout} />;
+  if (config?.enabled) return <AuthScreen config={config} onLogin={setSession} onRestart={restart} />;
+  if (config && config.enabled === false) return <ChatApp />;
+  return <div className="auth-shell"><div className="modal-card auth-card"><h2>ChitChat</h2><p>{error || 'Connecting to ChitChat…'}</p>{error && <button className="btn primary" onClick={restart}>Retry</button>}</div></div>;
+}
+
+function ChatApp({ session, onLogout }) {
   const [showSplash, setShowSplash] = useState(true);
   const finishSplash = useCallback(() => setShowSplash(false), []);
 
-  const [profile, setProfile] = useLocalStorage('chitchat_v2_profile', DEFAULT_PROFILE);
-  const [chats, setChats] = useLocalStorage('chitchat_v2_chats', SEED_CHATS);
-  const [conversations, setConversations] = useLocalStorage('chitchat_v2_messages', SEED_MESSAGES);
+  const scope = session ? ':' + session.account.id : '';
+  const [profile, setProfile] = useLocalStorage('chitchat_v2_profile' + scope,
+    session ? { ...DEFAULT_PROFILE, name: session.account.name } : DEFAULT_PROFILE);
+  const [chats, setChats] = useLocalStorage('chitchat_v2_chats' + scope, session ? [] : SEED_CHATS);
+  const [conversations, setConversations] = useLocalStorage('chitchat_v2_messages' + scope, session ? {} : SEED_MESSAGES);
   const [theme, setTheme] = useLocalStorage('chitchat_v2_theme', systemTheme());
-  const [secureMessages, setSecureMessages] = useLocalStorage('chitchat_v3_secure_messages', {}); // { [peerId]: [messages] }
+  const [secureMessages, setSecureMessages] = useLocalStorage('chitchat_v3_secure_messages' + scope, {}); // { [peerId]: [messages] }
   const [secureUnread, setSecureUnread] = useState({}); // { [peerId]: count }
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
 
-  const [activeChatId, setActiveChatId] = useState(() => SEED_CHATS[0]?.id ?? null);
+  const [activeChatId, setActiveChatId] = useState(() => session ? null : SEED_CHATS[0]?.id ?? null);
   const [mobileView, setMobileView] = useState('list');
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -219,6 +247,7 @@ export default function App() {
 
   // Real end-to-end encrypted chats through the relay server (see useSecureChannel.js).
   const secure = useSecureChannel({
+    session,
     name: unnamed ? '' : profile.name.trim(), // nobody is announced to others until they have a name
     onMessage: (peerId, text, msgId, meta) => {
       updateSecure(peerId, (list) => [...list, { id: msgId, sender: 'other', kind: 'text', text, ts: meta?.sentAt || Date.now() }]);
@@ -440,6 +469,12 @@ export default function App() {
     simulateDelivery(activeChat.id, message.id, false);
   };
 
+  const handleFoundContact = async (contact) => {
+    await secure.addContact(contact);
+    setNewChatOpen(false);
+    openChat(securePeerChatId(contact.id));
+  };
+
   const handleCreateChat = ({ name, phone }) => {
     const id = newId();
     setChats((prev) => [{ id, name, phone, unread: 0 }, ...prev]);
@@ -588,14 +623,16 @@ export default function App() {
               <button className="icon-btn" onClick={() => setProfileOpen(true)} aria-label="Edit profile" title="Edit profile">
                 <UserPen size={19} />
               </button>
+              {session && <button className="icon-btn" onClick={onLogout} aria-label="Log out" title="Log out"><LogOut size={19} /></button>}
             </div>
           </header>
 
+          {session && secure.problem && <p className="auth-connection-error" role="status">{secure.problem}</p>}
           <div className="search-wrap">
             <Search size={17} />
             <input
               type="text"
-              placeholder="Search chats or numbers"
+              placeholder={session ? 'Search chats' : 'Search chats or numbers'}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               aria-label="Search chats"
@@ -916,7 +953,9 @@ export default function App() {
       </div>
 
       {securityOpen && activePeer && <SecurityModal me={secure.me} peer={activePeer} onClose={() => setSecurityOpen(false)} />}
-      {newChatOpen && <NewChatModal onCreate={handleCreateChat} onClose={() => setNewChatOpen(false)} />}
+      {newChatOpen && (session
+        ? <ContactSearchModal token={session.token} onContact={handleFoundContact} onClose={() => setNewChatOpen(false)} />
+        : <NewChatModal onCreate={handleCreateChat} onClose={() => setNewChatOpen(false)} />)}
       {((unnamed && !showSplash) || profileOpen) && (
         <ProfileModal profile={profile} onSave={setProfile} onClose={() => setProfileOpen(false)} firstTime={unnamed} />
       )}

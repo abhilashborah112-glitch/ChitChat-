@@ -54,9 +54,9 @@ function loadIdentity() {
   return identityPromise;
 }
 
-function loadSeen() {
+function loadSeen(storageKey) {
   try {
-    const saved = JSON.parse(localStorage.getItem(SEEN_KEY));
+    const saved = JSON.parse(localStorage.getItem(storageKey));
     if (Array.isArray(saved)) return saved;
   } catch {
     // start empty
@@ -75,7 +75,7 @@ function loadSeen() {
  * Messages for people who are offline wait in the server's inbox. Packets can
  * arrive twice (at-least-once delivery), so repeats are dropped by (sender, msgId).
  */
-export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
+export function useSecureChannel({ name, session, onMessage, onMedia, onAck }) {
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState('connecting');
   const [problem, setProblem] = useState('');
@@ -87,7 +87,10 @@ export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
   const identityRef = useRef(null);
   const privateKeyRef = useRef(null);
   const peersRef = useRef(new Map()); // id -> { id, name, key, fingerprint, online }
-  const seenRef = useRef(loadSeen());
+  const accountIdentity = session?.identity;
+  const sessionToken = session?.token;
+  const seenKey = accountIdentity ? SEEN_KEY + ':' + accountIdentity.id : SEEN_KEY;
+  const seenRef = useRef(loadSeen(seenKey));
   const nameRef = useRef(name);
   const handlers = useRef({ onMessage, onMedia, onAck });
 
@@ -122,7 +125,7 @@ export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
     const rememberSeen = (id) => {
       seenRef.current = [...seenRef.current, id].slice(-MAX_SEEN);
       try {
-        localStorage.setItem(SEEN_KEY, JSON.stringify(seenRef.current));
+        localStorage.setItem(seenKey, JSON.stringify(seenRef.current));
       } catch {
         // not remembered across reloads
       }
@@ -187,26 +190,27 @@ export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
     }
 
     (async () => {
-      const identity = await loadIdentity();
+      const identity = accountIdentity || await loadIdentity();
       if (cancelled) return;
       identityRef.current = identity;
       privateKeyRef.current = await importPrivateKey(identity.privateJwk);
       const myPrint = await fingerprint(identity.publicJwk);
       if (cancelled) return;
 
-      socket = io(getServerUrl(), { transports: ['websocket'] });
+      socket = io(getServerUrl(), { transports: ['websocket'], ...(sessionToken ? { auth: { token: sessionToken } } : {}) });
       socketRef.current = socket;
 
       socket.on('connect', () => {
         setStatus('online');
         announce();
       });
-      socket.on('disconnect', () => {
+      socket.on('disconnect', (reason) => {
+        if (sessionToken && reason === 'io server disconnect') setProblem('This session ended. Sign in again to continue.');
         setStatus('offline');
         for (const peer of peersRef.current.values()) peer.online = false;
         publishPeers();
       });
-      socket.on('connect_error', () => setStatus('offline'));
+      socket.on('connect_error', (error) => { setStatus('offline'); if (sessionToken) setProblem(error.message); });
 
       socket.on(PACKET_EVENT, (packet, confirm) => {
         chain = chain
@@ -226,7 +230,7 @@ export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
       if (socket) socket.disconnect();
       socketRef.current = null;
     };
-  }, [announce, addLog, publishPeers]);
+  }, [announce, addLog, publishPeers, accountIdentity, sessionToken, seenKey]);
 
   // Tell everyone if the display name changes.
   useEffect(() => {
@@ -265,5 +269,13 @@ export function useSecureChannel({ name, onMessage, onMedia, onAck }) {
     return reply;
   }, [addLog]);
 
-  return { ready, status, problem, me, peers, log, send, sendMedia };
+  const addContact = useCallback(async (contact) => {
+    if (!privateKeyRef.current) throw new Error('Wait for the encryption keys to load.');
+    const key = await deriveSharedKey(privateKeyRef.current, contact.publicKey);
+    peersRef.current.set(contact.id, { id: contact.id, name: contact.name, key,
+      fingerprint: await fingerprint(contact.publicKey), online: contact.online });
+    publishPeers();
+  }, [publishPeers]);
+
+  return { ready, status, problem, me, peers, log, send, sendMedia, addContact };
 }

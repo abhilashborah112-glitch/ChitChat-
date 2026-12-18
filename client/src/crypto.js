@@ -118,3 +118,46 @@ export async function decryptMedia(key, { iv, ct }) {
   }
   return { ...metadata, bytes };
 }
+
+// Account key backup: the Google token authenticates the user, not the key.
+// A separate passphrase derives a local AES wrapping key. Neither passphrase,
+// wrapping key nor plaintext private JWK is ever sent to the server.
+const BACKUP_ITERATIONS = 600000;
+async function deriveBackupKey(passphrase, salt) {
+  const material = await crypto.subtle.importKey('raw', encoder.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: BACKUP_ITERATIONS },
+    material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
+  );
+}
+
+export async function createKeyBackup(passphrase, privateJwk) {
+  if (typeof passphrase !== 'string' || passphrase.length < 12 || passphrase.length > 128) {
+    throw new Error('Choose a passphrase between 12 and 128 characters.');
+  }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await deriveBackupKey(passphrase, salt);
+  const encrypted = await encryptText(key, JSON.stringify(privateJwk));
+  return { version: 1, iterations: BACKUP_ITERATIONS, salt: toBase64(salt), ...encrypted };
+}
+
+export async function unlockKeyBackup(passphrase, backup, publicKey) {
+  if (backup?.version !== 1 || backup.iterations !== BACKUP_ITERATIONS || fromBase64(backup.salt).length !== 16) {
+    throw new Error('Unsupported encryption backup.');
+  }
+  try {
+    const key = await deriveBackupKey(passphrase, fromBase64(backup.salt));
+    const privateJwk = JSON.parse(await decryptText(key, backup));
+    if (!privateJwk.d || privateJwk.x !== publicKey.x || privateJwk.y !== publicKey.y ||
+        privateJwk.kty !== 'EC' || privateJwk.crv !== 'P-256') throw new Error('Key mismatch.');
+    await importPrivateKey(privateJwk);
+    return privateJwk;
+  } catch {
+    throw new Error('Incorrect encryption passphrase or damaged key backup.');
+  }
+}
+
+export async function proveKeyPossession(privateJwk, challenge) {
+  const key = await deriveSharedKey(await importPrivateKey(privateJwk), challenge.publicKey);
+  return decryptText(key, challenge);
+}
