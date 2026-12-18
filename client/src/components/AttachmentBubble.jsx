@@ -36,7 +36,7 @@ export default function AttachmentBubble({ message }) {
           <strong>{message.fileName}</strong>
           <small>{formatBytes(message.size)}{missing ? ' · File unavailable on this device' : ''}</small>
         </span>
-        {url && (
+        {url && message.sender === 'other' && (
           <a className="attachment-download" href={url} download={message.fileName} aria-label={'Download ' + message.fileName} title="Download attachment">
             <Download size={19} />
           </a>
