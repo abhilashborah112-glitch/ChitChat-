@@ -17,8 +17,28 @@
 export function createMemoryStore() {
   const users = new Map();
   const inbox = new Map(); // id -> item
+  const accounts = new Map();
   return {
     name: 'memory',
+    async loadAccounts() { return [...accounts.values()].map((a) => structuredClone(a)); },
+    async findAccountByGoogleSub(sub) {
+      const account = [...accounts.values()].find((a) => a.googleSub === sub);
+      return account ? structuredClone(account) : null;
+    },
+    async findAccountByEmail(email) {
+      const account = [...accounts.values()].find((a) => a.email === email);
+      return account ? structuredClone(account) : null;
+    },
+    async createAccount(account) {
+      if ([...accounts.values()].some((a) => a.googleSub === account.googleSub || a.email === account.email || a.id === account.id)) {
+        throw Object.assign(new Error('Duplicate account'), { code: 11000 });
+      }
+      accounts.set(account.id, structuredClone(account));
+    },
+    async updateAccountName(id, name) {
+      const account = accounts.get(id);
+      if (account) account.name = name;
+    },
     async loadUsers() {
       return [...users.values()].map((hello) => structuredClone(hello));
     },

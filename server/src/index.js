@@ -2,6 +2,7 @@ import { createRelayServer } from './server.js';
 import { DEFAULT_INBOX_OPTIONS } from './relay.js';
 
 const port = Number(process.env.PORT) || 3001;
+const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
 const origins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
   .split(',')
   .map((origin) => origin.trim())
@@ -24,6 +25,7 @@ if (process.env.MONGODB_URI) {
       uri: process.env.MONGODB_URI,
       dbName: process.env.MONGODB_DB,
       ttlMs: inbox.ttlMs ?? DEFAULT_INBOX_OPTIONS.ttlMs,
+      accountsEnabled: Boolean(googleClientId),
     });
   } catch (error) {
     console.error(`\n✖ MongoDB connection failed.\n  ${error.message}\n`);
@@ -36,13 +38,14 @@ if (process.env.MONGODB_URI) {
   console.log('No MONGODB_URI set: running in memory only (users and messages vanish on restart).');
 }
 
-const { httpServer, relay, close } = createRelayServer({ origins, inbox, store });
+const { httpServer, relay, close } = createRelayServer({ origins, inbox, store, googleClientId });
 const restored = await relay.restore();
 if (store) console.log(`Loaded ${restored.users} known user(s) and ${restored.queued} queued message(s).`);
 
 httpServer.listen(port, () => {
   console.log(`ChitChat relay listening on http://localhost:${port}`);
   console.log(`Allowing connections from: ${origins.join(', ')}`);
+  console.log(googleClientId ? 'Google account authentication enabled.' : 'Google authentication not configured: local demo mode.');
 });
 
 // Ctrl+C: finish writes, then close the database connection cleanly.

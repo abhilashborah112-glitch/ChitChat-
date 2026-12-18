@@ -1687,3 +1687,24 @@ body {
 .attachment-progress, .attachment-error { font-size: 12px; margin: 0 12px 7px; }
 .attachment-error { color: #e34b65; }
 .attach-sending { font-size: 15px; line-height: 1; }
+
+/* Google account login and browser-only encryption passphrase. */
+.auth-shell { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: var(--bg, #151325); }
+.auth-card { width: min(100%, 440px); padding: 30px; text-align: center; max-height: 94dvh; overflow-y: auto; }
+.auth-card .welcome-mark { margin: 0 auto 8px; }
+.auth-brand { margin: 0 0 7px; font-size: 32px; letter-spacing: -.05em; }
+.auth-brand em { color: var(--accent, #8a63ff); font-style: normal; }
+.auth-sub { display:flex; align-items: center; justify-content:center; gap:6px; font-size:13px; color:var(--muted); margin-bottom:26px; }
+.auth-card h2 { font-size:20px; margin-bottom:12px; }
+.auth-copy { font-size:13px; color:var(--muted); line-height:1.55; margin:10px 0 16px; }
+.auth-copy svg { vertical-align: middle; }
+.google-button { display:flex; justify-content:center; min-height:44px; margin:20px 0; }
+.auth-card .field { text-align:left; margin:14px 0; }
+.auth-account { font-size:13px; color:var(--muted); overflow-wrap:anywhere; margin-bottom:18px; }
+.auth-password { position:relative; display:flex; align-items:center; }
+.auth-password input { padding-right:44px; width:100%; }
+.auth-password .icon-btn { position:absolute; right:4px; }
+.auth-checkbox { display:flex; gap:9px; text-align:left; align-items:flex-start; font-size:13px; margin:14px 0; }
+.auth-submit { width:100%; justify-content:center; margin:8px 0; }
+.auth-retry { display:block; margin:14px auto 0; }
+.auth-connection-error { font-size:12px; padding:0 14px; color:#e34b65; }

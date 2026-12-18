@@ -1,8 +1,9 @@
 # ChitChat server (relay)
 
 A small Node + Express + Socket.IO server. It forwards **end-to-end encrypted**
-messages between users. It only ever sees public keys and ciphertext, never
-private keys or message text, so it **cannot read the chats**.
+messages between users. For chat content it sees public keys and ciphertext, never
+plaintext private keys or message text. Account mode separately stores verified email
+addresses and encrypted private-key backups.
 
 ```
 Browser A  ──(ciphertext)──▶  server  ──(ciphertext)──▶  Browser B
@@ -64,7 +65,7 @@ to the database. On startup `relay.restore()` loads them back. A message is
 reported as `queued` only after the database confirmed it; if the database
 fails, the sender gets `undelivered: true` instead of a false "queued".
 
-Private keys and message text never reach the database.
+Plaintext private keys, recovery passphrases and message text never reach the database.
 
 ## Using it from the frontend
 
@@ -79,16 +80,16 @@ Normal users only see "end-to-end encrypted" and a **Verify security code** opti
 (keys and raw ciphertext, handy for demos) is hidden unless you open the app with
 `http://localhost:5173/?dev=1`. A private key is never shown anywhere.
 
-Every person the server knows appears as a locked chat. The browser keeps its
-identity in `localStorage`, so closing the browser and coming back keeps the same
-id and key. To try two people on one computer use two different browsers, or a
-private window.
+In legacy local-demo mode (no Google client ID), every person the relay knows
+appears as a locked chat and the browser keeps its demo identity in localStorage.
+For account-based messaging, configure Google Sign-In below instead. To test two
+people on one computer use two different browser profiles or a private window.
 
 ## Encrypted media (photos and documents)
 
 In a real locked chat, use the paperclip to send an image or document up to **2 MiB**.
 Photos: JPG/JPEG, PNG, GIF, WebP, BMP and AVIF. Documents: PDF, DOC/DOCX, TXT, XLSX and PPTX.
-The sender can download the original, and the receiver can preview images and download files.
+Both participants can preview images, but only the receiver sees the download button.
 
 The browser packs the original bytes and a small metadata header (filename, MIME type,
 size and image/document kind), then encrypts the entire envelope with AES-256-GCM
@@ -226,3 +227,62 @@ instead of the message silently disappearing.
   now the id is just whatever the client announces.
 - **Several chats at once:** the frontend currently pairs with one peer; it
   could keep a key per contact.
+
+## Google Sign-In and encrypted account recovery (local presentation)
+
+Keep your existing MongoDB settings in `server/.env`. Create a **Web application**
+OAuth client in [Google Cloud Console](https://console.cloud.google.com/auth/clients).
+Configure the consent screen and add your demo accounts as test users if required.
+Add these authorized JavaScript origins:
+
+- `http://localhost`
+- `http://localhost:5173`
+
+Copy the public client ID (ending in `.apps.googleusercontent.com`) to your server
+environment. This ID is not a secret; no Google client secret is needed.
+
+```dotenv
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+```
+
+Run `npm install` inside `server/` for the Google token verification dependency,
+then restart the server and frontend. Open `http://localhost:5173`. Google must be
+reachable over the internet. Use a verified Gmail or Google-managed Workspace account.
+If GOOGLE_CLIENT_ID is unset, the original local demonstration mode remains available;
+do not expose that unauthenticated mode publicly.
+
+1. Sign in with Google. The server verifies the signed ID token, audience,
+   expiry, nonce and verified Google-managed email. It uses the stable Google
+   account subject, not a display name, as the account identity.
+2. On first registration, enter a display name and a separate strong encryption
+   passphrase (at least 12 characters; never use your Google password). The
+   browser creates the existing ECDH P-256 identity and encrypts its private JWK
+   using PBKDF2-SHA-256 (600,000 iterations, random salt) and AES-256-GCM (fresh IV).
+   MongoDB's new `accounts` collection contains the stable account ID, verified
+   Google subject/email, name, public key and encrypted key backup only.
+3. On subsequent sign-ins, the browser downloads the encrypted backup after
+   Google verification and decrypts it locally. An ECDH/AES-GCM challenge requiring
+   the corresponding private key is checked before an authenticated relay session
+   is granted. The existing ECDH/AES-GCM text and media protocol is unchanged.
+4. Use **New chat** and enter the other person's registered Google email.
+   The authenticated exact-match search returns their public identity and presence.
+   Existing security-code verification remains available.
+
+Use two separate registered accounts in two browser profiles for the presentation.
+Sessions are held in browser/server memory and expire after 12 hours or server
+restart; sign in and unlock again after a page refresh or logout. Only one active
+relay connection per account is supported. A forgotten encryption passphrase
+cannot be reset to recover the old key. A weak passphrase can make an encrypted
+backup vulnerable to offline guessing; choose a strong one.
+
+Account-mode data is separated from legacy demo data; no migration or deletion
+of the old database entries is performed. Local delivered chat history and
+downloaded files are not synchronized across devices or encrypted at rest.
+Pending offline messages can be decrypted after restoring the same account key
+on another browser. If MongoDB is not configured, accounts and queued messages
+are held in memory and disappear after server restart.
+
+This is a localhost development feature, not a production deployment. Secure
+HTTPS/WSS hosting, hardened session storage, key continuity/recovery and a
+security review are future work. Keep the localhost-only demo private; do not
+expose the HTTP relay or use a plain HTTP LAN address for real accounts.
