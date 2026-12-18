@@ -23,13 +23,20 @@ export const PACKET_EVENT = 'packet';
 
 const MAX_ID_LENGTH = 64;
 const MAX_NAME_LENGTH = 40;
-const MAX_PACKET_BYTES = 32 * 1024; // generous for a text message + keys
+const MAX_PACKET_BYTES = 32 * 1024; // text messages
+// A 2 MiB file + 4-byte header length + up to 4096 bytes of encrypted
+// metadata + 16-byte GCM tag, encoded as Base64. Leave room for JSON.
+const MAX_MEDIA_CT_LENGTH = 4 * Math.ceil((2 * 1024 * 1024 + 4 + 4096 + 16) / 3);
+export const MAX_MEDIA_PACKET_BYTES = MAX_MEDIA_CT_LENGTH + 1024;
+const MAX_MEDIA_PER_WINDOW = 6;
 const MAX_PACKETS_PER_WINDOW = 60;
 const WINDOW_MS = 10_000;
 
 export const DEFAULT_INBOX_OPTIONS = {
   maxPerUser: 200, // queued packets per recipient
   maxTotal: 10_000, // queued packets across all recipients
+  maxBytesPerUser: 16 * 1024 * 1024, // serialized packets; bound media storage
+  maxBytesTotal: 96 * 1024 * 1024,
   ttlMs: 7 * 24 * 60 * 60 * 1000, // drop packets older than 7 days
   ackTimeoutMs: 5_000, // how long to wait for the client to confirm a delivery
   sweepMs: 60_000, // how often expired packets are cleaned out
@@ -53,7 +60,10 @@ function isPublicKey(key) {
 /** Returns an error string, or null if the packet is acceptable. */
 export function validatePacket(packet) {
   if (!isObject(packet)) return 'Packet must be an object.';
-  if (JSON.stringify(packet).length > MAX_PACKET_BYTES) return 'Packet is too large.';
+  const media = packet.type === 'msg' && packet.kind === 'media';
+  if (Buffer.byteLength(JSON.stringify(packet), 'utf8') > (media ? MAX_MEDIA_PACKET_BYTES : MAX_PACKET_BYTES)) {
+    return 'Packet is too large.';
+  }
   if (!isShortString(packet.from, MAX_ID_LENGTH)) return 'Missing or invalid "from".';
 
   switch (packet.type) {
@@ -63,7 +73,17 @@ export function validatePacket(packet) {
       return null;
     case 'msg':
       if (!isShortString(packet.to, MAX_ID_LENGTH)) return 'Missing or invalid "to".';
-      if (!isShortString(packet.iv, 64) || !isShortString(packet.ct, MAX_PACKET_BYTES)) {
+      if (packet.kind !== undefined && packet.kind !== 'text' && packet.kind !== 'media') {
+        return 'Unknown message kind.';
+      }
+      if (media) {
+        if (!isShortString(packet.msgId, MAX_ID_LENGTH)) return 'Missing or invalid media message id.';
+        if (typeof packet.iv !== 'string' || !/^[A-Za-z0-9+/]{16}$/.test(packet.iv) ||
+            !isShortString(packet.ct, MAX_MEDIA_CT_LENGTH) ||
+            packet.ct.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(packet.ct)) {
+          return 'Invalid encrypted attachment.';
+        }
+      } else if (!isShortString(packet.iv, 64) || !isShortString(packet.ct, MAX_PACKET_BYTES)) {
         return 'A message needs "iv" and "ct".';
       }
       return null;
@@ -87,7 +107,8 @@ function sanitize(packet) {
         publicKey: { kty: 'EC', crv: 'P-256', x: packet.publicKey.x, y: packet.publicKey.y },
       };
     case 'msg':
-      return { type: 'msg', from: packet.from, to: packet.to, msgId: packet.msgId, iv: packet.iv, ct: packet.ct };
+      return { type: 'msg', from: packet.from, to: packet.to, msgId: packet.msgId, iv: packet.iv, ct: packet.ct,
+        ...(packet.kind === 'media' ? { kind: 'media' } : {}) };
     default:
       return { type: 'ack', from: packet.from, to: packet.to, msgId: packet.msgId };
   }
@@ -106,6 +127,15 @@ export function attachRelay(io, options = {}) {
   const online = new Map(); // userId -> socket id
   const inbox = new Map(); // userId -> [{ id, packet, storedAt, inFlight }]
   let queuedTotal = 0;
+  let queuedBytesTotal = 0;
+  const queuedBytesByUser = new Map();
+  const packetBytes = (packet) => Buffer.byteLength(JSON.stringify(packet), 'utf8');
+  function adjustBytes(userId, diff) {
+    queuedBytesTotal += diff;
+    const bytes = (queuedBytesByUser.get(userId) ?? 0) + diff;
+    if (bytes > 0) queuedBytesByUser.set(userId, bytes);
+    else queuedBytesByUser.delete(userId);
+  }
 
   /** Runs a store write in the background; a failure is logged, never crashes the server. */
   const background = (work, what) => {
@@ -129,7 +159,9 @@ export function attachRelay(io, options = {}) {
         continue;
       }
       const list = inbox.get(item.userId) ?? [];
-      list.push({ id: item.id, packet: item.packet, storedAt: item.storedAt, inFlight: false });
+      const bytes = packetBytes(item.packet);
+      list.push({ id: item.id, packet: item.packet, storedAt: item.storedAt, inFlight: false, bytes });
+      adjustBytes(item.userId, bytes);
       inbox.set(item.userId, list);
       queued += 1;
     }
@@ -146,6 +178,7 @@ export function attachRelay(io, options = {}) {
     if (index === -1) return;
     list.splice(index, 1);
     queuedTotal -= 1;
+    adjustBytes(userId, -item.bytes);
     if (store) background(() => store.removeInboxItem(item.id), 'remove from inbox');
     if (list.length === 0) inbox.delete(userId);
   }
@@ -166,14 +199,18 @@ export function attachRelay(io, options = {}) {
   async function enqueue(userId, packet) {
     purgeExpired(userId);
     const list = inbox.get(userId) ?? [];
-    if (list.length >= config.maxPerUser || queuedTotal >= config.maxTotal) {
+    const bytes = packetBytes(packet);
+    if (list.length >= config.maxPerUser || queuedTotal >= config.maxTotal ||
+        (queuedBytesByUser.get(userId) ?? 0) + bytes > config.maxBytesPerUser ||
+        queuedBytesTotal + bytes > config.maxBytesTotal) {
       return 'Recipient inbox is full.';
     }
-    const item = { id: randomUUID(), packet, storedAt: Date.now(), inFlight: false };
+    const item = { id: randomUUID(), packet, storedAt: Date.now(), inFlight: false, bytes };
     // Reserve the spot straight away (before waiting) so parallel messages respect the limits.
     list.push(item);
     inbox.set(userId, list);
     queuedTotal += 1;
+    adjustBytes(userId, bytes);
     if (store) {
       try {
         await store.addInboxItem({ id: item.id, userId, packet, storedAt: item.storedAt });
@@ -184,6 +221,7 @@ export function attachRelay(io, options = {}) {
         if (index !== -1) {
           current.splice(index, 1);
           queuedTotal -= 1;
+          adjustBytes(userId, -bytes);
           if (current.length === 0) inbox.delete(userId);
         }
         return 'Could not store the message, please try again.';
@@ -220,21 +258,24 @@ export function attachRelay(io, options = {}) {
     let userId = null;
     let windowStart = Date.now();
     let windowCount = 0;
+    let mediaWindowCount = 0;
 
-    const rateLimited = () => {
+    const rateLimited = (isMedia) => {
       const now = Date.now();
       if (now - windowStart > WINDOW_MS) {
         windowStart = now;
         windowCount = 0;
+        mediaWindowCount = 0;
       }
       windowCount += 1;
-      return windowCount > MAX_PACKETS_PER_WINDOW;
+      if (isMedia) mediaWindowCount += 1;
+      return windowCount > MAX_PACKETS_PER_WINDOW || (isMedia && mediaWindowCount > MAX_MEDIA_PER_WINDOW);
     };
 
     socket.on(PACKET_EVENT, (raw, callback) => {
       const reply = typeof callback === 'function' ? callback : () => {};
 
-      if (rateLimited()) return reply({ ok: false, error: 'Slow down: too many packets.' });
+      if (rateLimited(raw?.type === 'msg' && raw?.kind === 'media')) return reply({ ok: false, error: 'Slow down: too many packets.' });
 
       const problem = validatePacket(raw);
       if (problem) return reply({ ok: false, error: problem });

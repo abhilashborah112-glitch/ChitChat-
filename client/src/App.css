@@ -1678,3 +1678,12 @@ body {
   letter-spacing: 0.04em;
   word-break: break-all;
 }
+
+/* Encrypted media shares the existing chat bubble and theme. */
+.secure-attachment { min-width: 0; }
+.secure-attachment .bubble-image { max-width: 100%; max-height: 320px; object-fit: contain; }
+.attachment-download { flex: 0 0 auto; display: grid; place-items: center; padding: 7px; color: inherit; border-radius: 8px; }
+.attachment-download:hover { background: rgba(128, 128, 128, .18); }
+.attachment-progress, .attachment-error { font-size: 12px; margin: 0 12px 7px; }
+.attachment-error { color: #e34b65; }
+.attach-sending { font-size: 15px; line-height: 1; }

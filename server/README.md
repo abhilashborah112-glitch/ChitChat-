@@ -84,6 +84,35 @@ identity in `localStorage`, so closing the browser and coming back keeps the sam
 id and key. To try two people on one computer use two different browsers, or a
 private window.
 
+## Encrypted media (photos and documents)
+
+In a real locked chat, use the paperclip to send an image or document up to **2 MiB**.
+Photos: JPG/JPEG, PNG, GIF, WebP, BMP and AVIF. Documents: PDF, DOC/DOCX, TXT, XLSX and PPTX.
+The sender can download the original, and the receiver can preview images and download files.
+
+The browser packs the original bytes and a small metadata header (filename, MIME type,
+size and image/document kind), then encrypts the entire envelope with AES-256-GCM
+and a fresh 12-byte IV. The relay sees an ordinary `msg` with `kind: 'media'` plus
+routing fields, IV and ciphertext, but not the original filename, MIME type or file bytes.
+Ciphertext size and the fact that it is a media packet remain visible metadata.
+
+Media uses the existing `inbox` collection when the recipient is offline. No new collection
+or object storage is required; the only new field inside the stored packet is the optional
+`kind: 'media'`. The same expiry and acknowledgement mechanism applies. The receiver
+stores decrypted files in browser IndexedDB before acknowledging; chat history contains
+only attachment references and display metadata. Online delivery has the same existing
+relay limitations as text; downloaded/local copies are not encrypted at rest by ChitChat.
+
+In addition to the existing packet-count limits, queued packets are limited to 16 MiB
+of serialized packet data per recipient and 96 MiB across all recipients (these are
+configurable via the relay's inbox options). Media has its own burst limit of six
+packets per ten seconds per connection. The Socket.IO payload allowance accounts for
+Base64 and encryption overhead, while the text packet limit remains 32 KiB.
+
+Both communicating browsers and the relay should be updated to the same version.
+The original text packet and existing stored documents remain compatible. The server is
+not a file scanner; only open documents you trust.
+
 ## The packet format (the contract with the frontend)
 
 One Socket.IO event, `packet`. The packet shapes are **identical** to what
@@ -94,6 +123,7 @@ switching the client to this server only changes the transport.
 | ------- | ------------------------------------------- | -------------------------------- |
 | `hello` | `from`, `name`, `publicKey`, `reply`        | "I'm online, here's my public key" |
 | `msg`   | `from`, `to`, `msgId`, `iv`, `ct`           | Encrypted message for `to`       |
+| `msg` (media) | `from`, `to`, `msgId`, `kind: 'media'`, `iv`, `ct` | Encrypted attachment envelope |
 | `ack`   | `from`, `to`, `msgId`                       | Delivery receipt                 |
 | `bye`   | `from`                                      | Sent **by the server** when someone disconnects |
 
